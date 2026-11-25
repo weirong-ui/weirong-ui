@@ -7,12 +7,13 @@
 基于 controller-runtime 的 Kubernetes Operator：**Prometheus 多信号弹性伸缩 + 分级故障自愈 + 准入控制**。不满足于 HPA「只伸缩、不自愈」，想做一个能让应用自己变强、自己疗伤的控制系统。定位是实现研究、**不打算被生产采用**：每条能力都附可复算的实测证据与失败记录，没实测的就标"未实测"。
 
 - ✅ **P0–P4 全部闭环**：`App` CRD → Deployment/Service 自动管理；弹性伸缩（真 Prometheus 打流验证 1→5→1）；分级自愈（CrashLoop → 摘除 → 自动回滚，真集群 + CI 双验证）；金丝雀错误率自动回滚
-- ✅ **Admission Webhook**：禁 latest / 跨字段校验 / 默认值注入，自签证书方案不依赖 cert-manager；cosign keyless 镜像签名 + Kyverno 策略（按 CKS 考点组织的安全实践）
-- ✅ **手写 mini-Informer**：ListWatch → DeltaFIFO → Store → WorkQueue，约 400 行泛型实现
-- ✅ **AI 推理弹性**：队列深度 / TTFT / KV cache 占用率三信号，默认 vLLM 指标名（`WithQuery` 可换 SGLang/TGI）——⚠️ 只有单测覆盖，**没在真实 vLLM 集群跑过**
+- ✅ **Admission Webhook**：禁 latest / 跨字段校验 / 默认值注入，自签证书方案不依赖 cert-manager；CI 用 cosign keyless 签镜像 digest 并签完自验，Kyverno 策略在全集群禁 latest 与无 tag 镜像、对 `kubestasis-system` 强制验签
+- ✅ **手写 mini-Informer**：ListWatch → DeltaFIFO → Store → WorkQueue，约 550 行泛型实现
+- ✅ **AI 推理弹性**：队列深度 / TTFT / KV cache 占用率三信号，默认 vLLM 指标名（`WithQuery` 可换 SGLang/TGI）。在真 vLLM + 单卡 T4 上跑过两轮：一次 QueueDepth 244 / TTFT p95 76s 越线，副本 1→3；补跑用单信号隔离把 KVCacheUsage 推到峰值 1.000，独立驱动 1→2→3。三条信号各自都触发过决策，**但不是同一轮同时越线**；n=1，扩出来的副本不承接流量，不算端到端弹性
 - ✅ **envtest + Helm Chart**：真实 apiserver 的控制循环回归（创建、状态回写、删除放闸、漂移拉回四类链路）；chart 在真集群 `helm upgrade --install` 验证，自签 / cert-manager 双证书方案
-- ✅ **压测对比 vs 原生 HPA**：同镜像、同资源、同流量时间线；前四轮废数据逐轮记了废因，其中一轮连原始 CSV 都没留，报告里如实标"未归档"。扩容响应的方差尚未补齐、只作定性参考——重复实验的判定线已预注册。**具体数字一律以仓库报告为准，这里不复述**
-- 🧪 **单元测试 + CI 门**：docs / build（含 `-race` 数据竞争检测）/ envtest / chart / e2e（kind 真集群）/ 多架构镜像。用例数与最新状态只在[仓库 README](https://github.com/weirong-ui/kubestasis) 维护，这里不写数字（写一次就要同步一次，必然漂）
+- ✅ **高可用**：`replicaCount > 1` 时 chart 自动补 PDB（`minAvailable: 1`）与软反亲和；双副本真集群实测三任 leader 依次持租约，两次击杀 leader 分别 18s / 17s 被接管（判定线 45s），切换期间没有重复执行，副本峰值 2。判定线在采集之前写死，判定式自相矛盾的那轮也留着没删
+- ✅ **压测对比 vs 原生 HPA**：同镜像、同资源、同流量时间线。五轮里前四轮全废：时间轴错挂、`scrape_timeout` 写反、一个窗口连跳两级、对称迟滞带，逐轮记了废因，其中一轮连原始 CSV 都没留，报告里标"未归档"。有效那轮的副本-分钟低于原生 HPA，但扩容响应只有 n=1，方差预检还指出三轮值混了同机 CPU 争抢，所以只作定性参考；成对重复实验的判定线在数据落盘前就锁死了。**具体数字一律以仓库报告为准，这里不复述**
+- 🧪 **单元测试 + CI 门**：docs / build（含 `-race` 数据竞争检测）/ envtest / chart / e2e（kind 真集群）/ 多架构镜像。用例数不在正文里写死，而是由 CI 拿 `--- PASS` 实测数去对徽章，对不上就红；最新状态只在[仓库 README](https://github.com/weirong-ui/kubestasis) 维护
 
 ## 📖 学习笔记：[cloud-native-notes](https://github.com/weirong-ui/cloud-native-notes)
 
@@ -47,19 +48,11 @@
 
 ## 开发方式说明
 
-这个项目大量用 AI 辅助。按模块说清楚用在哪，"部分工作由 AI 协助"那种句子读不出信息，等于免责声明。
+这个项目大量用 AI 辅助。原来这里有一张按模块的分工表，写哪些代码由 AI 起草、哪部分我逐行改。那种句子证明不了什么，2026-11-24 已经从项目 README 里删了，这里也不再贴。
 
-| 模块 | 分工 |
-|---|---|
-| `internal/controller`（Reconcile、status 回写、Finalizer 时序） | 骨架我写；冲突重试、删除放闸、条件竞态这些边界由 AI 起草，我逐行改 |
-| `internal/scaler` / `internal/healer` | 语义我定：取最紧急者、迟滞只挡缩容、窗口状态放 status、`BelowTarget` 三态、分级顺序；实现与单测 AI 起草，我改 |
-| `internal/webhook` | AI 起草；校验规则与默认值我定 |
-| `pkg/miniinformer`（约 400 行泛型 ListWatch/DeltaFIFO/WorkQueue） | 我写；AI 用来对照 client-go 源码讲解 |
-| `test/envtest`、`test/e2e` | 断言我定；样板 AI 起草 |
-| `hack/`（报告复算、方差预检、文档一致性门） | AI 起草，口径我复核 |
-| `docs/`、掘金文章 | 我写；AI 润色，数字与结论我回原始 CSV 核 |
+换成能查的东西：[docs/ai-collaboration.md](https://github.com/weirong-ui/kubestasis/blob/main/docs/ai-collaboration.md) 收了 7 条记录，每条写清问题靠什么手段暴露、修在哪个提交、哪道门防止它回来。里面有我自己写错的：徽章曾写着 144 个用例，真实 `--- PASS` 是 149；e2e 那道 PDB 回归门把断言写反了，跑满六分钟后失败。这两条都留在文档里，没删。
 
-一条底线：AI 写下的每个"已验证"都要有对应的命令输出，没有就删。STATUS 里那些"未实测"就是这条底线的产物。
+一条底线没变：AI 写下的每个"已验证"都要有对应的命令输出，没有就删。STATUS 里那些"未实测"就是这条底线的产物。
 
 可核验的痕迹：提交历史是多轮修复与重构（而非一次性导入）、5 轮压测含废轮及废因、
 `hack/variance_precheck.py` 可对现有 CSV 独立重跑、重复实验的判定线在数据落盘前已预注册锁定。
